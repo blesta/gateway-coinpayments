@@ -289,14 +289,19 @@ class CoinPayments extends NonmerchantGateway
     private function checkIpnRequestIsValid($post)
     {
         $error_msg = null;
+        $merchant_id = trim($this->meta['merchant_id'] ?? '');
+        $ipn_secret = trim($this->meta['ipn_secret'] ?? '');
 
-        if ((isset($post['ipn_mode']) ? $post['ipn_mode'] : null) == 'hmac') {
-            if (isset($_SERVER['HTTP_HMAC']) && !empty($_SERVER['HTTP_HMAC'])) {
+        // Nothing can be verified without both credentials, an empty secret would allow signatures to be forged
+        if ($merchant_id === '' || $ipn_secret === '') {
+            $error_msg = 'Merchant ID or IPN secret not configured';
+        } elseif ((isset($post['ipn_mode']) ? $post['ipn_mode'] : null) == 'hmac') {
+            if (!empty($_SERVER['HTTP_HMAC']) && is_string($_SERVER['HTTP_HMAC'])) {
                 $request = file_get_contents('php://input');
                 if ($request !== false && !empty($request)) {
-                    if ((isset($post['merchant']) ? $post['merchant'] : null) == trim($this->meta['merchant_id'] ?? '')) {
-                        $hmac = hash_hmac('sha512', $request, trim($this->meta['ipn_secret'] ?? ''));
-                        if ($hmac !== $_SERVER['HTTP_HMAC']) {
+                    if ((isset($post['merchant']) ? $post['merchant'] : null) === $merchant_id) {
+                        $hmac = hash_hmac('sha512', $request, $ipn_secret);
+                        if (!hash_equals($hmac, $_SERVER['HTTP_HMAC'])) {
                             $error_msg = 'HMAC signature does not match';
                         }
                     } else {
@@ -308,17 +313,19 @@ class CoinPayments extends NonmerchantGateway
             } else {
                 $error_msg = 'No HMAC signature sent.';
             }
-        } else {
-            if ((isset($post['ipn_mode']) ? $post['ipn_mode'] : null) == 'httpauth'
-                && !(isset($_SERVER['PHP_AUTH_USER'])
-                    && isset($_SERVER['PHP_AUTH_PW'])
-                    && $_SERVER['PHP_AUTH_USER'] == trim($this->meta['merchant_id'] ?? '')
-                    && $_SERVER['PHP_AUTH_PW'] == trim($this->meta['ipn_secret'] ?? ''))
+        } elseif ((isset($post['ipn_mode']) ? $post['ipn_mode'] : null) == 'httpauth') {
+            if (!isset($_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'])
+                || !is_string($_SERVER['PHP_AUTH_USER'])
+                || !is_string($_SERVER['PHP_AUTH_PW'])
+                || !hash_equals($merchant_id, $_SERVER['PHP_AUTH_USER'])
+                || !hash_equals($ipn_secret, $_SERVER['PHP_AUTH_PW'])
             ) {
-                    $error_msg = 'Invalid merchant id/ipn secret';
-            } else {
-                $error_msg = 'Unknown IPN mode!';
+                $error_msg = 'Invalid merchant id/ipn secret';
+            } elseif ((isset($post['merchant']) ? $post['merchant'] : null) !== $merchant_id) {
+                $error_msg = 'No or incorrect Merchant ID passed';
             }
+        } else {
+            $error_msg = 'Unknown IPN mode!';
         }
 
         return $error_msg;
@@ -364,14 +371,17 @@ class CoinPayments extends NonmerchantGateway
         }
 
         if ($error_msg) {
-            $report = 'IPN Error: ' . $error_msg . "\n\n";
-            $report .= "POST Variables\n\n";
-            foreach ($post as $k => $v) {
-                $report .= '|' . $k . '| = |' . $v . "|\n";
-            }
-            $report .= 'HTTP Auth User = |' . $_SERVER['PHP_AUTH_USER'] . "|\n";
-            $report .= 'HTTP Auth Pass = |' . $_SERVER['PHP_AUTH_PW'] . "|\n";
-            $this->log((isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : null), serialize($report), 'output', true);
+            $this->Input->setErrors($this->getCommonError('invalid'));
+
+            // Log the reason the IPN could not be verified
+            $this->log(
+                (isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : null),
+                'IPN Error: ' . $error_msg . "\n\n" . json_encode($post, JSON_PRETTY_PRINT),
+                'output',
+                false
+            );
+
+            return;
         }
 
         return [
